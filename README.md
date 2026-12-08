@@ -14,7 +14,7 @@ It runs as an ordinary PHP site (shared hosting, Plesk, cPanel, any PHP-FPM setu
 - **Limits:** statement time limit, row cap and response-size cap.
 - **Audit log:** one JSON line per call, with IP and user agent.
 - **Self-test:** a CLI script that proves the account is read-only and that hidden data stays hidden.
-- **Grants script (MariaDB):** creates a `SELECT`-only account. It removes secrets and personal-data columns by name, and can block whole tables.
+- **Grants script (MariaDB):** creates a `SELECT`-only account with per-column grants. It removes secrets and personal-data columns by name, and can block whole tables.
 
 ## Security model
 
@@ -26,7 +26,7 @@ Requests have to get past every layer, in this order:
 | 2 | **HTTPS only** | Plain-HTTP requests are refused, so the key never travels unencrypted. HSTS header is sent. |
 | 3 | **Bearer key** | 32+ random bytes, compared in constant time. Claude stores it encrypted. |
 | 4 | **Statement filter** | Only read statements. Multi-statements, locking reads, `INTO OUTFILE`, `SLEEP` and `BENCHMARK` are refused. |
-| 5 | **Database grants** | The account has `SELECT` only. Hidden columns and blocked tables are enforced by the database itself, so a bug in the PHP still can't write or reveal them. |
+| 5 | **Database grants** | The account has `SELECT` only, granted per column. Hidden columns and blocked tables are enforced by the database itself, so a bug in the PHP still can't write or reveal them. |
 | 6 | **Limits** | Per-statement time limit, max 5 connections (set by the grants script), row and size caps. |
 
 ### "Claude only": what is and isn't enforced
@@ -113,9 +113,15 @@ To update later, run `git pull` in the same folder. `config.php` and `storage/` 
    - Common secret and personal-data column names are already hidden in every table. Session and token tables are blocked.
 2. Run the whole file as a database admin. In phpMyAdmin, paste it into the SQL tab; Plesk's server-level phpMyAdmin is under Tools & Settings → Database Servers.
 
-The result is a summary: tables fully readable, tables with hidden columns, columns hidden, tables blocked.
+The result is a summary: tables readable, tables with hidden columns, columns hidden, tables not readable.
 
-**Re-run it after schema changes.** New tables and columns stay invisible until you do.
+How the script decides what to grant:
+
+- **Always per column.** Tables and columns added later stay invisible until you run the script again. `SELECT *` on a table that has gained a new column is refused until then.
+- **Names with characters outside `[A-Za-z0-9_$]` are never granted.** A crafted table or column name can't rewrite the generated `GRANT` statements, even though the script runs as admin.
+- **Views only if `SQL SECURITY INVOKER`.** A `DEFINER` view runs with its creator's rights and could expose hidden columns or blocked tables, so it is never granted. An `INVOKER` view that touches a hidden column can't be used at all.
+
+**Re-run it after schema changes.**
 
 ### 5. Configure
 

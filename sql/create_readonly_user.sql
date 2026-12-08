@@ -2,7 +2,11 @@
 -- Run as a database admin account that has CREATE USER and GRANT OPTION
 -- (on Plesk: Tools & Settings > Database Servers > phpMyAdmin).
 -- Re-runnable: it removes the account's grants and grants again from the current schema.
--- Run it again after new tables or columns are added (they stay invisible until then).
+-- Grants are always per column, so tables and columns added later stay invisible
+-- until you run it again.
+-- Names with characters outside [A-Za-z0-9_$] are never granted, and views are
+-- granted only when they are SQL SECURITY INVOKER (a DEFINER view could expose
+-- hidden columns or blocked tables).
 --
 -- Edit only the SETTINGS block. Generate the password with: openssl rand -hex 24
 
@@ -31,40 +35,37 @@ EXECUTE IMMEDIATE CONCAT('REVOKE ALL PRIVILEGES, GRANT OPTION FROM ', @ro_accoun
 
 DELIMITER $$
 BEGIN NOT ATOMIC
-    DECLARE v_hidden INT DEFAULT 0;
     DECLARE v_cols TEXT DEFAULT NULL;
 
     FOR t IN (
-        SELECT TABLE_SCHEMA AS s, TABLE_NAME AS n
-        FROM information_schema.TABLES
-        WHERE FIND_IN_SET(CONVERT(TABLE_SCHEMA USING utf8mb4), CONVERT(@ro_databases USING utf8mb4)) > 0
-          AND TABLE_TYPE IN ('BASE TABLE', 'VIEW')
-        ORDER BY TABLE_SCHEMA, TABLE_NAME
+        SELECT tb.TABLE_SCHEMA AS s, tb.TABLE_NAME AS n
+        FROM information_schema.TABLES tb
+        LEFT JOIN information_schema.VIEWS vw
+               ON vw.TABLE_SCHEMA = tb.TABLE_SCHEMA AND vw.TABLE_NAME = tb.TABLE_NAME
+        WHERE FIND_IN_SET(CONVERT(tb.TABLE_SCHEMA USING utf8mb4), CONVERT(@ro_databases USING utf8mb4)) > 0
+          AND (tb.TABLE_TYPE = 'BASE TABLE' OR (tb.TABLE_TYPE = 'VIEW' AND vw.SECURITY_TYPE = 'INVOKER'))
+          AND tb.TABLE_SCHEMA REGEXP '^[A-Za-z0-9_$]+$'
+          AND tb.TABLE_NAME REGEXP '^[A-Za-z0-9_$]+$'
+        ORDER BY tb.TABLE_SCHEMA, tb.TABLE_NAME
     ) DO
         IF FIND_IN_SET(LOWER(CONVERT(t.n USING utf8mb4)), LOWER(CONVERT(@blocked_tables USING utf8mb4))) = 0
            AND t.n NOT LIKE 'oauth\_%'
            AND t.n NOT LIKE 'telescope\_%' THEN
 
-            SELECT
-                COALESCE(SUM(
-                    FIND_IN_SET(LOWER(CONVERT(COLUMN_NAME USING utf8mb4)), LOWER(CONVERT(@hidden_names USING utf8mb4))) > 0
-                    OR FIND_IN_SET(LOWER(CONVERT(CONCAT(TABLE_NAME, '.', COLUMN_NAME) USING utf8mb4)), LOWER(CONVERT(@hidden_columns USING utf8mb4))) > 0
-                ), 0),
-                GROUP_CONCAT(
-                    CASE
-                        WHEN FIND_IN_SET(LOWER(CONVERT(COLUMN_NAME USING utf8mb4)), LOWER(CONVERT(@hidden_names USING utf8mb4))) = 0
-                         AND FIND_IN_SET(LOWER(CONVERT(CONCAT(TABLE_NAME, '.', COLUMN_NAME) USING utf8mb4)), LOWER(CONVERT(@hidden_columns USING utf8mb4))) = 0
-                        THEN CONCAT('`', COLUMN_NAME, '`')
-                    END
-                    ORDER BY ORDINAL_POSITION SEPARATOR ', '
-                )
-            INTO v_hidden, v_cols
+            SELECT GROUP_CONCAT(
+                       CASE
+                           WHEN COLUMN_NAME REGEXP '^[A-Za-z0-9_$]+$'
+                            AND FIND_IN_SET(LOWER(CONVERT(COLUMN_NAME USING utf8mb4)), LOWER(CONVERT(@hidden_names USING utf8mb4))) = 0
+                            AND FIND_IN_SET(LOWER(CONVERT(CONCAT(TABLE_NAME, '.', COLUMN_NAME) USING utf8mb4)), LOWER(CONVERT(@hidden_columns USING utf8mb4))) = 0
+                           THEN CONCAT('`', COLUMN_NAME, '`')
+                       END
+                       ORDER BY ORDINAL_POSITION SEPARATOR ', '
+                   )
+            INTO v_cols
             FROM information_schema.COLUMNS
             WHERE TABLE_SCHEMA = t.s AND TABLE_NAME = t.n;
 
-            IF v_hidden = 0 THEN
-                EXECUTE IMMEDIATE CONCAT('GRANT SELECT ON `', t.s, '`.`', t.n, '` TO ', @ro_account);
-            ELSEIF v_cols IS NOT NULL THEN
+            IF v_cols IS NOT NULL THEN
                 EXECUTE IMMEDIATE CONCAT('GRANT SELECT (', v_cols, ') ON `', t.s, '`.`', t.n, '` TO ', @ro_account);
             END IF;
         END IF;
@@ -73,18 +74,13 @@ END$$
 DELIMITER ;
 
 -- Summary
-SELECT 'tables fully readable' AS what, COUNT(*) AS tables
-FROM information_schema.TABLE_PRIVILEGES
-WHERE CONVERT(GRANTEE USING utf8mb4) = CONVERT(@ro_account USING utf8mb4)
-UNION ALL
-SELECT 'tables with hidden columns', COUNT(DISTINCT TABLE_SCHEMA, TABLE_NAME)
+SELECT 'tables readable' AS what, COUNT(DISTINCT TABLE_SCHEMA, TABLE_NAME) AS total
 FROM information_schema.COLUMN_PRIVILEGES
 WHERE CONVERT(GRANTEE USING utf8mb4) = CONVERT(@ro_account USING utf8mb4)
 UNION ALL
-SELECT 'columns hidden', COUNT(*)
+SELECT 'tables with hidden columns', COUNT(DISTINCT c.TABLE_SCHEMA, c.TABLE_NAME)
 FROM information_schema.COLUMNS c
-WHERE FIND_IN_SET(CONVERT(c.TABLE_SCHEMA USING utf8mb4), CONVERT(@ro_databases USING utf8mb4)) > 0
-  AND EXISTS (
+WHERE EXISTS (
       SELECT 1 FROM information_schema.COLUMN_PRIVILEGES p
       WHERE CONVERT(p.GRANTEE USING utf8mb4) = CONVERT(@ro_account USING utf8mb4)
         AND p.TABLE_SCHEMA = c.TABLE_SCHEMA AND p.TABLE_NAME = c.TABLE_NAME
@@ -95,14 +91,22 @@ WHERE FIND_IN_SET(CONVERT(c.TABLE_SCHEMA USING utf8mb4), CONVERT(@ro_databases U
         AND p.TABLE_SCHEMA = c.TABLE_SCHEMA AND p.TABLE_NAME = c.TABLE_NAME AND p.COLUMN_NAME = c.COLUMN_NAME
   )
 UNION ALL
-SELECT 'tables blocked', COUNT(*)
+SELECT 'columns hidden', COUNT(*)
+FROM information_schema.COLUMNS c
+WHERE EXISTS (
+      SELECT 1 FROM information_schema.COLUMN_PRIVILEGES p
+      WHERE CONVERT(p.GRANTEE USING utf8mb4) = CONVERT(@ro_account USING utf8mb4)
+        AND p.TABLE_SCHEMA = c.TABLE_SCHEMA AND p.TABLE_NAME = c.TABLE_NAME
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM information_schema.COLUMN_PRIVILEGES p
+      WHERE CONVERT(p.GRANTEE USING utf8mb4) = CONVERT(@ro_account USING utf8mb4)
+        AND p.TABLE_SCHEMA = c.TABLE_SCHEMA AND p.TABLE_NAME = c.TABLE_NAME AND p.COLUMN_NAME = c.COLUMN_NAME
+  )
+UNION ALL
+SELECT 'tables not readable', COUNT(*)
 FROM information_schema.TABLES t
 WHERE FIND_IN_SET(CONVERT(t.TABLE_SCHEMA USING utf8mb4), CONVERT(@ro_databases USING utf8mb4)) > 0
-  AND NOT EXISTS (
-      SELECT 1 FROM information_schema.TABLE_PRIVILEGES p
-      WHERE CONVERT(p.GRANTEE USING utf8mb4) = CONVERT(@ro_account USING utf8mb4)
-        AND p.TABLE_SCHEMA = t.TABLE_SCHEMA AND p.TABLE_NAME = t.TABLE_NAME
-  )
   AND NOT EXISTS (
       SELECT 1 FROM information_schema.COLUMN_PRIVILEGES p
       WHERE CONVERT(p.GRANTEE USING utf8mb4) = CONVERT(@ro_account USING utf8mb4)
